@@ -2,29 +2,26 @@
 Chatterbox TTS Service Wrapper
 """
 import io
-import os
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 import soundfile as sf
 import torch
-from chatterbox.tts import ChatterboxTTS
 
 from app.config import get_settings
-
 
 
 class TTSService:
     """Wrapper for Chatterbox TTS model."""
     
     _instance: Optional["TTSService"] = None
-    _model: Optional[ChatterboxTTS] = None
+    _model = None  # Type annotation omitted to avoid import issues
     
     def __init__(self):
         self.settings = get_settings()
-        self.voices_dir = Path(self.settings.data_dir) / "voices"
-        self.voices_dir.mkdir(parents=True, exist_ok=True)
+        self.voices_dir = self.settings.voices_dir
+        self._sample_rate: int = 24000  # Default, will be updated when model loads
         
     @classmethod
     def get_instance(cls) -> "TTSService":
@@ -46,13 +43,23 @@ class TTSService:
                 print(f"[TTS] {device} not available, falling back to CPU")
             return "cpu"
     
-    def load_model(self) -> ChatterboxTTS:
+    def load_model(self):
         """Load the TTS model (lazy loading)."""
         if self._model is None:
+            # Import here to avoid loading torch on import
+            from chatterbox.tts import ChatterboxTTS
+            
             device = self._get_device()
             print(f"[TTS] Loading Chatterbox model on {device}...")
-            self._model = ChatterboxTTS.from_pretrained(device=device)
-            print(f"[TTS] Model loaded successfully")
+            
+            try:
+                self._model = ChatterboxTTS.from_pretrained(device=device)
+                self._sample_rate = self._model.sr
+                print(f"[TTS] Model loaded successfully (sample rate: {self._sample_rate})")
+            except Exception as e:
+                print(f"[TTS] Error loading model: {e}")
+                raise RuntimeError(f"Failed to load TTS model: {e}") from e
+                
         return self._model
     
     def get_voice_path(self, voice_id: str) -> Optional[Path]:
@@ -64,6 +71,12 @@ class TTSService:
         voice_path = self.voices_dir / f"{voice_id}.wav"
         if voice_path.exists():
             return voice_path
+        
+        # Check for other audio formats
+        for ext in [".mp3", ".flac", ".ogg"]:
+            alt_path = self.voices_dir / f"{voice_id}{ext}"
+            if alt_path.exists():
+                return alt_path
         
         return None
     
@@ -91,41 +104,50 @@ class TTSService:
         # Get voice reference if specified
         voice_path = self.get_voice_path(voice_id)
         
-        # Generate audio
-        if voice_path:
-            wav = model.generate(
-                text,
-                audio_prompt_path=str(voice_path),
-                exaggeration=exaggeration,
-                cfg_weight=cfg_weight,
-            )
-        else:
-            wav = model.generate(
-                text,
-                exaggeration=exaggeration,
-                cfg_weight=cfg_weight,
-            )
+        if voice_id != "default" and voice_path is None:
+            raise FileNotFoundError(f"Voice '{voice_id}' not found")
         
-        # Convert to bytes using soundfile
-        buffer = io.BytesIO()
-        # Convert from torch tensor to numpy, ensure correct shape (samples,) or (samples, channels)
-        wav_np = wav.squeeze().cpu().numpy()
-        sf.write(buffer, wav_np, model.sr, format="WAV")
-        buffer.seek(0)
-        
-        return buffer.read()
+        try:
+            # Generate audio
+            if voice_path:
+                wav = model.generate(
+                    text,
+                    audio_prompt_path=str(voice_path),
+                    exaggeration=exaggeration,
+                    cfg_weight=cfg_weight,
+                )
+            else:
+                wav = model.generate(
+                    text,
+                    exaggeration=exaggeration,
+                    cfg_weight=cfg_weight,
+                )
+            
+            # Convert to bytes using soundfile
+            buffer = io.BytesIO()
+            # Convert from torch tensor to numpy, ensure correct shape
+            wav_np = wav.squeeze().cpu().numpy()
+            sf.write(buffer, wav_np, self._sample_rate, format="WAV")
+            buffer.seek(0)
+            
+            return buffer.read()
+            
+        except Exception as e:
+            print(f"[TTS] Synthesis error: {e}")
+            raise RuntimeError(f"Speech synthesis failed: {e}") from e
     
     def list_voices(self) -> list[dict]:
         """List all available voices."""
         voices = [{"id": "default", "name": "Default", "custom": False}]
         
-        for voice_file in self.voices_dir.glob("*.wav"):
-            voice_id = voice_file.stem
-            voices.append({
-                "id": voice_id,
-                "name": voice_id,
-                "custom": True,
-            })
+        for voice_file in self.voices_dir.glob("*"):
+            if voice_file.suffix.lower() in [".wav", ".mp3", ".flac", ".ogg"]:
+                voice_id = voice_file.stem
+                voices.append({
+                    "id": voice_id,
+                    "name": voice_id,
+                    "custom": True,
+                })
         
         return voices
     
@@ -145,12 +167,20 @@ class TTSService:
         if voice_id == "default":
             return False
         
-        voice_path = self.voices_dir / f"{voice_id}.wav"
-        if voice_path.exists():
-            voice_path.unlink()
-            return True
+        # Check all possible extensions
+        for ext in [".wav", ".mp3", ".flac", ".ogg"]:
+            voice_path = self.voices_dir / f"{voice_id}{ext}"
+            if voice_path.exists():
+                voice_path.unlink()
+                return True
         
         return False
+    
+    def voice_exists(self, voice_id: str) -> bool:
+        """Check if a voice exists."""
+        if voice_id == "default":
+            return True
+        return self.get_voice_path(voice_id) is not None
     
     def is_model_loaded(self) -> bool:
         """Check if model is loaded."""
